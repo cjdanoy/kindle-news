@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""kindle-news 1.3 - a personal daily newspaper for Kindle.
+"""kindle-news 1.4 - a personal daily newspaper for Kindle.
 
   python3 kindle-news.py setup     first-time setup (asks a few questions)
   python3 kindle-news.py run       build an issue and send it now
   python3 kindle-news.py preview   build an issue, don't send it
+  python3 kindle-news.py times 06:30        change the daily delivery time
+  python3 kindle-news.py times 06:30,17:30  deliver more than once a day
 
-Needs only Python 3.7+. Feeds live in ~/.kindle-news/feeds.txt.
+Needs only Python 3.7+. If Pillow (python3-pil) is installed, pictures are
+also shrunk and WebP ones converted. Feeds live in ~/.kindle-news/feeds.txt.
 """
 import concurrent.futures as futures
 import datetime as dt
@@ -16,6 +19,7 @@ import getpass
 import hashlib
 import html
 import imaplib
+import io
 import ipaddress
 import json
 import os
@@ -36,7 +40,13 @@ import zipfile
 from email.message import EmailMessage
 from html.parser import HTMLParser
 
-VERSION = "1.3"
+try:
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = 40000000
+except ImportError:
+    Image = None
+
+VERSION = "1.4"
 HOME = os.path.join(os.path.expanduser("~"), ".kindle-news")
 CONFIG = os.path.join(HOME, "config.json")
 FEEDS = os.path.join(HOME, "feeds.txt")
@@ -44,6 +54,9 @@ STATE = os.path.join(HOME, "state.json")
 LOG = os.path.join(HOME, "log.txt")
 AGENT = "Mozilla/5.0 (compatible; kindle-news/%s; personal reader)" % VERSION
 MAX_BYTES = 5 * 1024 * 1024
+PICS_PER_STORY = 3
+MAX_PIC = 700 * 1024            # one picture, as stored in the issue
+MAX_PICS = 13 * 1024 * 1024     # all pictures; Gmail refuses mail over 25 MB
 
 DEFAULT_FEEDS = """\
 # One feed per line:  Section | Name | Feed address | Max stories per issue
@@ -150,11 +163,11 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(SafeRedirect)
 
 
-def fetch(url):
+def fetch(url, accept="*/*"):
     url = urllib.parse.quote(url, safe="%/:=&?~#+!$,;'@()*[]")
     check_url(url)
     req = urllib.request.Request(url, headers={
-        "User-Agent": AGENT, "Accept": "*/*"})
+        "User-Agent": AGENT, "Accept": accept})
     with OPENER.open(req, timeout=25) as r:
         return r.read(MAX_BYTES), r.headers
 
@@ -164,7 +177,7 @@ def fetch(url):
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
         "meta", "source", "track", "wbr"}
 SKIP = {"script", "style", "nav", "footer", "aside", "form", "noscript", "svg",
-        "button", "iframe", "figure", "figcaption", "select", "template",
+        "button", "iframe", "figcaption", "select", "template",
         "head", "header"}
 BLOCK = {"p", "h2", "h3", "h4", "li", "blockquote", "pre"}
 CLOSES_P = BLOCK | {"div", "ul", "ol", "section", "article", "table", "h1"}
@@ -176,11 +189,32 @@ BOILER = re.compile(r"^(read more|continue reading|advertisement|sign up|"
 
 
 class Node:
-    __slots__ = ("tag", "parent", "kids", "skip")
+    __slots__ = ("tag", "parent", "kids", "skip", "src")
 
     def __init__(self, tag, parent, skip=False):
         self.tag, self.parent, self.skip = tag, parent, skip
         self.kids = []
+        self.src = ""
+
+
+NOT_PHOTO = re.compile(r"logo|icon|avatar|gravatar|pixel|spacer|badge|emoji|"
+                       r"sprite|tracking|\.svg|placeholder|blank\.", re.I)
+
+
+def image_src(a):
+    """Best address for an <img>, allowing for lazy loading and srcset."""
+    if re.match(r"^\d+$", a.get("width") or "") and int(a["width"]) < 200:
+        return ""
+    choices = []
+    for part in re.split(r",\s+", a.get("srcset") or a.get("data-srcset") or ""):
+        m = re.match(r"^(\S+)\s+(\d+)w$", part.strip())
+        if m:
+            choices.append((int(m.group(2)), m.group(1)))
+    good = sorted(c for c in choices if c[0] >= 600)
+    src = good[0][1] if good else next(
+        (a[k] for k in ("data-src", "data-lazy-src", "data-original", "src")
+         if a.get(k) and not a[k].startswith("data:")), "")
+    return "" if NOT_PHOTO.search(src) else src.strip()
 
 
 class Tree(HTMLParser):
@@ -192,6 +226,12 @@ class Tree(HTMLParser):
         if tag in VOID:
             if tag == "br":
                 self.cur.kids.append(" ")
+            elif tag == "img":
+                src = image_src(dict(attrs))
+                if src:
+                    node = Node("img", self.cur)
+                    node.src = src
+                    self.cur.kids.append(node)
             return
         if tag in CLOSES_P and self.cur.tag == "p":
             self.cur = self.cur.parent
@@ -239,6 +279,29 @@ def walk(node):
                          if isinstance(k, Node) and not k.skip)
 
 
+def images_in(node):
+    stack, out = [node], []
+    while stack:
+        n = stack.pop()
+        if n.src:
+            out.append(n.src)
+        stack.extend(k for k in reversed(n.kids)
+                     if isinstance(k, Node) and not k.skip)
+    return out
+
+
+def lead_image(source):
+    """The picture a page nominates for link previews."""
+    for tag in re.findall(r"<meta\b[^>]*>", source[:300000], re.I):
+        if re.search(r"""["'](og:image|twitter:image)["']""", tag, re.I):
+            m = re.search(r"""content\s*=\s*(?:"([^"]+)"|'([^']+)')""", tag, re.I)
+            if m:
+                src = html.unescape(m.group(1) or m.group(2)).strip()
+                if not NOT_PHOTO.search(src):
+                    return src
+    return ""
+
+
 def parse_html(source):
     t = Tree()
     t.feed(source)
@@ -266,6 +329,11 @@ def readable(source):
     best = max(score.values(), key=lambda s: s[0])[1]
     blocks, seen = [], set()
     for n in walk(best):
+        if n.tag == "img" or n.tag in BLOCK and n.tag != "blockquote":
+            for src in images_in(n):
+                if src not in seen:
+                    seen.add(src)
+                    blocks.append(("img", src))
         if n.tag not in BLOCK or n.tag == "blockquote" and any(
                 isinstance(k, Node) and k.tag == "p" for k in n.kids):
             continue
@@ -323,7 +391,13 @@ def parse_feed(data):
         if local(el.tag) not in ("item", "entry"):
             continue
         it = {"title": "", "link": "", "date": None, "summary": "",
-              "body": "", "comments": ""}
+              "body": "", "comments": "", "image": ""}
+        for c in el.iter():
+            kind = (c.get("type") or "") + (c.get("medium") or "")
+            if c.get("url") and not it["image"] and (
+                    local(c.tag) == "thumbnail" or "image" in kind) and \
+                    not NOT_PHOTO.search(c.get("url")):
+                it["image"] = c.get("url")
         for c in el:
             name, value = local(c.tag), (c.text or "").strip()
             if name == "title" and not it["title"]:
@@ -417,7 +491,7 @@ def fill_story(it):
         text = re.sub(r"https?://\S+", "", it["summary"])
         it["blocks"], it["short"] = [("p", shorten(text, 300))], False
         return it
-    size = lambda b: sum(len(t) for _, t in b)
+    size = lambda b: sum(len(x) for t, x in b if t != "img")
     blocks = readable(it["body"]) if it["body"] else []
     if size(blocks) < 1200:
         try:
@@ -431,6 +505,7 @@ def fill_story(it):
                     source = data.decode(charset, "replace")
                 except LookupError:
                     source = data.decode("utf-8", "replace")
+                it["image"] = lead_image(source) or it["image"]
                 page = readable(source)
                 if size(page) > size(blocks):
                     blocks = page
@@ -442,7 +517,20 @@ def fill_story(it):
         if it["comments"] and summary.startswith("Article URL"):
             summary = ""  # Hacker News puts only links here
         blocks = [("p", summary)] if summary else []
-    it["blocks"] = blocks
+    # Lead picture first, unless the article already contains the same one.
+    stem = lambda u: re.sub(r"(-\d+x\d+)?\.\w+$", "", urllib.parse.unquote(
+        urllib.parse.urlsplit(u).path).rsplit("/", 1)[-1]).lower()
+    inline = {stem(x) for t, x in blocks if t == "img"}
+    if it["image"] and stem(it["image"]) not in inline:
+        blocks = [("img", it["image"])] + blocks
+    kept, it["blocks"] = 0, []
+    for t, x in blocks:
+        if t == "img":
+            kept += 1
+            if kept > PICS_PER_STORY:
+                continue
+            x = urllib.parse.urljoin(it["link"], x)
+        it["blocks"].append((t, x))
     return it
 
 
@@ -486,6 +574,64 @@ def collect_news(state, now):
             picked.extend(chosen)
         list(pool.map(fill_story, picked))
     return [(s, i) for s, i in sections.items() if i], problems
+
+
+# ---------- pictures ----------
+
+def picture(url):
+    """Return (extension, bytes) for a Kindle-friendly picture, or None."""
+    try:
+        data, _ = fetch(url, "image/jpeg,image/png,image/gif;q=0.8,*/*;q=0.1")
+        if len(data) < 3000 or len(data) >= MAX_BYTES:
+            return None
+        if Image is not None:
+            im = Image.open(io.BytesIO(data))
+            if im.width < 150 or im.height < 100:
+                return None
+            im.draft("RGB", (1000, 1000))
+            im.thumbnail((1000, 1000))
+            if im.mode != "RGB":
+                im = im.convert("RGBA")
+                flat = Image.new("RGB", im.size, "white")
+                flat.paste(im, mask=im.split()[3])
+                im = flat
+            out = io.BytesIO()
+            im.save(out, "JPEG", quality=72)
+            return "jpg", out.getvalue()
+        ext = ("jpg" if data[:3] == b"\xff\xd8\xff" else
+               "png" if data[:8] == b"\x89PNG\r\n\x1a\n" else
+               "gif" if data[:4] == b"GIF8" else None)
+        return (ext, data) if ext and len(data) <= MAX_PIC else None
+    except Exception:
+        return None  # a missing picture never holds up the paper
+
+
+def collect_pictures(sections):
+    """Download pictures, every story's first one before any extras."""
+    ranked, uses = [], {}
+    for _, items in sections:
+        for it in items:
+            urls = [x for t, x in it["blocks"] if t == "img"]
+            if is_video(it):
+                urls = [it["image"]] if it["image"] else []
+            for rank, u in enumerate(urls):
+                ranked.append((rank, len(ranked), u))
+                if rank == 0:
+                    uses[u] = uses.get(u, 0) + 1
+    # The same lead on several stories is a site's stock banner, not a photo.
+    wanted = list(dict.fromkeys(u for _, _, u in sorted(ranked)
+                                if uses.get(u, 0) < 3))
+    pics, total = {}, 0
+    with futures.ThreadPoolExecutor(4) as pool:
+        for start in range(0, len(wanted), 12):
+            batch = wanted[start:start + 12]
+            for u, got in zip(batch, pool.map(picture, batch)):
+                if got and total + len(got[1]) <= MAX_PICS:
+                    total += len(got[1])
+                    pics[u] = ("i%03d.%s" % (len(pics) + 1, got[0]), got[1])
+            if total > MAX_PICS * 0.97:
+                break
+    return pics
 
 
 # ---------- Gmail (read-only) ----------
@@ -558,6 +704,12 @@ p{margin:0 0 .7em}.by{font-size:.85em;font-style:italic}
 .date{text-align:center;border-bottom:1px solid;padding-bottom:.6em}
 .item{margin:0 0 .55em}.mail{border-bottom:1px solid;margin:0 0 1em}
 pre{white-space:pre-wrap;font-size:.8em}
+.pic{margin:.6em 0;text-align:center}.pic img{max-width:100%;height:auto}
+.front{font-size:.8em;line-height:1.2}
+.front .date{margin:0 0 .5em;padding-bottom:.4em}
+.front h2{font-size:1em;margin:.8em 0 .2em;text-transform:uppercase}
+.front .item{margin:0 0 .25em}.front .by{font-size:.8em}
+nav{font-size:.8em;line-height:1.2}nav ol{margin:0;padding-left:1.2em}
 """
 
 
@@ -577,10 +729,17 @@ def stamp(d):
                           d.strftime("%I:%M %p").lstrip("0"))
 
 
-def story_page(it):
+def pic_tag(pics, url):
+    if url not in pics:
+        return ""
+    return '<div class="pic"><img src="%s" alt="Picture"/></div>' % pics[url][0]
+
+
+def story_page(it, pics):
     by = " \u00b7 ".join(x for x in (it["source"], stamp(it["date"])) if x)
     out = ["<h1>%s</h1><p class=\"by\">%s</p>" % (esc(it["title"]), esc(by))]
-    out += ["<%s>%s</%s>" % (t, esc(x), t) if t != "li"
+    out += [pic_tag(pics, x) if t == "img"
+            else "<%s>%s</%s>" % (t, esc(x), t) if t != "li"
             else "<p>\u2022 %s</p>" % esc(x)
             for t, x in ((("p" if t == "blockquote" else t), x)
                          for t, x in it["blocks"])]
@@ -594,10 +753,9 @@ def story_page(it):
 
 
 def build_epub(path, name, now, sections, mails, held, problems,
-               weather=None):
-    title = "%s \u2013 %s %d" % (name, now.strftime("%a %b"), now.day)
-    if now.hour >= 12:
-        title += " (PM)"
+               weather=None, pics=None):
+    pics = pics or {}
+    title = "%s - %s %d, %d" % (name, now.strftime("%b"), now.day, now.year)
     files, toc = [], []          # (filename, xhtml), (label, file, children)
     front = ['<h1 class="mast">%s</h1><p class="date">%s %d, %d</p>' % (
         esc(name), now.strftime("%A, %B"), now.day, now.year)]
@@ -619,7 +777,8 @@ def build_epub(path, name, now, sections, mails, held, problems,
                             esc(" \u00b7 ".join(x for x in (m["from"], stamp(m["date"])) if x)),
                             esc(m["text"]) or "(no text)"))
             front.append('<p class="item"><b>%s</b>: %s</p>'
-                         % (esc(m["from"]), esc(m["subject"])))
+                         % (esc(shorten(m["from"], 30)),
+                            esc(shorten(m["subject"], 70))))
         if held:
             body.append('<p class="by">%d security email%s (codes, password '
                         'resets) left out on purpose.</p>'
@@ -640,11 +799,12 @@ def build_epub(path, name, now, sections, mails, held, problems,
             for v in videos:
                 about = v["blocks"][0][1]
                 body.append('<div class="mail"><h2>%s</h2><p class="by">%s</p>'
-                            '%s<p class="by"><a href="%s">Watch on YouTube</a>'
+                            '%s%s<p class="by"><a href="%s">Watch on YouTube</a>'
                             '</p></div>' % (
                                 esc(v["title"]),
                                 esc(" \u00b7 ".join(x for x in (
                                     v["source"], stamp(v["date"])) if x)),
+                                pic_tag(pics, v["image"]),
                                 "<p>%s</p>" % esc(about) if about else "",
                                 esc(v["link"])))
                 front.append('<p class="item"><b>%s</b>: %s</p>'
@@ -658,15 +818,15 @@ def build_epub(path, name, now, sections, mails, held, problems,
         for it in items:
             count += 1
             fn = "s%03d.xhtml" % count
-            files.append((fn, story_page(it)))
-            kids.append((it["title"], fn, []))
+            files.append((fn, story_page(it, pics)))
+            kids.append((shorten(it["title"], 60), fn, []))
             front.append('<p class="item"><a href="%s">%s</a> <span class="by">'
                          '%s</span></p>' % (fn, esc(it["title"]), esc(it["source"])))
         toc.append((section, kids[0][1], kids))
     if problems:
         front.append("<h2>Didn't load today</h2>" + "".join(
             '<p class="by">%s</p>' % esc(p) for p in problems))
-    files.insert(0, ("front.xhtml", page(title, "".join(front))))
+    files.insert(0, ("front.xhtml", page(title, '<div class="front">%s</div>' % "".join(front))))
     toc.insert(0, ("Front page", "front.xhtml", []))
 
     def nav(rows):
@@ -691,17 +851,20 @@ def build_epub(path, name, now, sections, mails, held, problems,
            'unique-identifier="id"><metadata '
            'xmlns:dc="http://purl.org/dc/elements/1.1/">'
            '<dc:identifier id="id">%s</dc:identifier><dc:title>%s</dc:title>'
-           '<dc:language>en</dc:language><dc:creator>%s</dc:creator>'
+           '<dc:language>en</dc:language><dc:creator>Daily edition</dc:creator><dc:date>%s</dc:date>'
            '<meta property="dcterms:modified">%s</meta></metadata><manifest>'
            '<item id="nav" href="nav.xhtml" properties="nav" '
            'media-type="application/xhtml+xml"/>'
            '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>'
            '<item id="css" href="style.css" media-type="text/css"/>%s</manifest>'
            '<spine toc="ncx">%s</spine></package>') % (
-        book, esc(title), esc(name),
+        book, esc(title), now.strftime("%Y-%m-%d"),
         now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "".join('<item id="%s" href="%s" media-type="application/xhtml+xml"/>'
-                % (f[:-6], f) for f, _ in files),
+                % (f[:-6], f) for f, _ in files) + "".join(
+            '<item id="%s" href="%s" media-type="image/%s"/>'
+            % (f[:-4], f, "jpeg" if f.endswith("jpg") else f[-3:])
+            for f, _ in pics.values()),
         "".join('<itemref idref="%s"/>' % f[:-6] for f, _ in files))
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("mimetype", "application/epub+zip", zipfile.ZIP_STORED)
@@ -723,6 +886,8 @@ def build_epub(path, name, now, sections, mails, held, problems,
                    % (book, esc(title), ncx(toc)))
         for f, content in files:
             z.writestr("OEBPS/" + f, content)
+        for f, content in pics.values():
+            z.writestr("OEBPS/" + f, content, zipfile.ZIP_STORED)
     return title, count
 
 
@@ -734,7 +899,7 @@ def send(cfg, path, title):
     m.set_content("Today's issue is attached.")
     with open(path, "rb") as f:
         m.add_attachment(f.read(), maintype="application", subtype="epub+zip",
-                         filename=os.path.basename(path))
+                         filename=re.sub(r'[\\/:*?"<>|]', "", title) + ".epub")
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=60,
                           context=ssl.create_default_context()) as s:
         s.login(cfg["gmail"], cfg["app_password"])
@@ -766,11 +931,13 @@ def run(deliver=True):
     if not sections and not mails:
         print("  nothing new, so nothing sent.")
         return
+    pics = collect_pictures(sections) if cfg.get("pictures", True) else {}
     path = os.path.join(HOME, "news-%s.epub" % now.strftime("%Y-%m-%d-%H%M"))
     title, count = build_epub(path, cfg["name"], now, sections, mails, held, problems,
-                              weather)
+                              weather, pics)
     os.chmod(path, 0o600)
-    print("  %d stories, %d emails: %s" % (count, len(mails), path))
+    print("  %d stories, %d pictures, %d emails: %s"
+          % (count, len(pics), len(mails), path))
     if not deliver:
         return
     send(cfg, path, title)
@@ -859,6 +1026,14 @@ def setup():
 
 def main():
     command = sys.argv[1] if len(sys.argv) == 2 else ""
+    if len(sys.argv) == 3 and sys.argv[1] == "times":
+        times = parse_times(sys.argv[2])
+        if not times:
+            sys.exit("Use 24-hour times, like 06:30 or 06:30,17:30")
+        schedule(times)
+        print("The paper now goes out every day at " + " and ".join(
+            "%02d:%02d" % t for t in times) + ", and at no other time.")
+        return
     if command not in ("setup", "run", "preview"):
         sys.exit(__doc__)
     try:
