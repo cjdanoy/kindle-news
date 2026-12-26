@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kindle-news 1.1 - a personal daily newspaper for Kindle.
+"""kindle-news 1.2 - a personal daily newspaper for Kindle.
 
   python3 kindle-news.py setup     first-time setup (asks a few questions)
   python3 kindle-news.py run       build an issue and send it now
@@ -35,7 +35,7 @@ import zipfile
 from email.message import EmailMessage
 from html.parser import HTMLParser
 
-VERSION = "1.1"
+VERSION = "1.2"
 HOME = os.path.join(os.path.expanduser("~"), ".kindle-news")
 CONFIG = os.path.join(HOME, "config.json")
 FEEDS = os.path.join(HOME, "feeds.txt")
@@ -726,7 +726,7 @@ def setup():
     old = load(CONFIG, {})
     print("kindle-news %s setup\n" % VERSION)
     cfg = dict(old)
-    cfg["name"] = ask("Name of your newspaper", old.get("name", "The Daily Fiarf"))
+    cfg["name"] = ask("Name of your newspaper", old.get("name", "Last Night's Internet"))
     is_mail = lambda a: re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", a)
     cfg["gmail"] = ask("Your Gmail address", old.get("gmail", ""), is_mail)
     cfg["kindle"] = ask("Your Send-to-Kindle address", old.get("kindle", ""),
