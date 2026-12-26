@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kindle-news 1.2 - a personal daily newspaper for Kindle.
+"""kindle-news 1.3 - a personal daily newspaper for Kindle.
 
   python3 kindle-news.py setup     first-time setup (asks a few questions)
   python3 kindle-news.py run       build an issue and send it now
@@ -13,6 +13,7 @@ import email
 import email.policy
 import email.utils
 import getpass
+import hashlib
 import html
 import imaplib
 import ipaddress
@@ -35,7 +36,7 @@ import zipfile
 from email.message import EmailMessage
 from html.parser import HTMLParser
 
-VERSION = "1.2"
+VERSION = "1.3"
 HOME = os.path.join(os.path.expanduser("~"), ".kindle-news")
 CONFIG = os.path.join(HOME, "config.json")
 FEEDS = os.path.join(HOME, "feeds.txt")
@@ -52,7 +53,6 @@ Austin | KUT | https://www.kut.org/kut-rss-feed-all-content.rss | 6
 Austin | KXAN | https://www.kxan.com/feed/ | 5
 US and world | NPR | https://feeds.npr.org/1001/rss.xml | 6
 US and world | PBS News Hour | https://www.pbs.org/newshour/feeds/rss/headlines | 4
-US and world | NPR World | https://feeds.npr.org/1004/rss.xml | 4
 Politics | The Hill | https://thehill.com/homenews/feed/ | 5
 Politics | NPR Politics | https://feeds.npr.org/1014/rss.xml | 4
 Politics | Fox News Politics | https://moxie.foxnews.com/google-publisher/politics.xml | 4
@@ -61,14 +61,24 @@ Money | NPR Economy | https://feeds.npr.org/1017/rss.xml | 3
 Video games | PC Gamer | https://www.pcgamer.com/rss/ | 5
 Video games | VGC | https://www.videogameschronicle.com/feed/ | 5
 Video games | Game Developer | https://www.gamedeveloper.com/rss.xml | 4
-Forums | Hacker News | https://hnrss.org/frontpage | 5
+Tech and internet | 404 Media | https://www.404media.co/rss/ | 4
+Tech and internet | Hacker News | https://hnrss.org/frontpage | 5
 Music gear | CDM | https://cdm.link/feed/ | 3
 Music gear | Synthtopia | https://www.synthtopia.com/feed/ | 4
 Security | Krebs on Security | https://krebsonsecurity.com/feed/ | 2
 
-# Untested: Reddit often refuses automated readers. Remove the # to try it.
-# Forums | r/Austin | https://www.reddit.com/r/Austin/top/.rss?t=day | 6
+# YouTube channels show up as a list of new uploads (Shorts are skipped).
+YouTube | Atrioc | https://www.youtube.com/feeds/videos.xml?channel_id=UCgv4dPk_qZNAbUW9WkuLPSA | 3
+YouTube | Everything is Science | https://www.youtube.com/feeds/videos.xml?channel_id=UCA4OPrTS5RjKXugNAEcHXEw | 3
+YouTube | Game Maker's Toolkit | https://www.youtube.com/feeds/videos.xml?channel_id=UCqJ-Xo29CKyLTjn6z2XwYAw | 3
+YouTube | Andrew Huang | https://www.youtube.com/feeds/videos.xml?channel_id=UCdcemy56JtVTrsFIOoqvV8g | 3
+YouTube | Kurzgesagt | https://www.youtube.com/feeds/videos.xml?channel_id=UCsXVk37bltHxD1rDPwtNM8Q | 3
 """
+
+# Feed lists shipped by earlier versions. One that was never edited is upgraded.
+OLD_DEFAULTS = {"8be2ceaa80c9331789cf31821ef06aa02584393facc9d48bacc4d19f26065618"}
+
+WEATHER = "30.2672,-97.7431"  # Austin, TX. Override with "weather" in config.json
 
 # Mail that should never be copied to Amazon's servers.
 SECRET_MAIL = re.compile(
@@ -332,11 +342,56 @@ def parse_feed(data):
                 it["summary"] = value
             elif name in ("encoded", "content"):
                 it["body"] = value or it["body"]
+            elif name == "group":  # YouTube tucks the description in here
+                for g in c:
+                    if local(g.tag) == "description":
+                        it["summary"] = g.text or ""
             elif name == "comments" and value.startswith("http"):
                 it["comments"] = value
         if it["title"] and it["link"]:
             items.append(it)
     return items
+
+
+def upgrade_feeds():
+    with open(FEEDS, encoding="utf-8") as f:
+        current = f.read()
+    if hashlib.sha256(current.encode("utf-8")).hexdigest() in OLD_DEFAULTS:
+        with open(FEEDS, "w", encoding="utf-8") as f:
+            f.write(DEFAULT_FEEDS)
+        print("  feed list upgraded to the %s set." % VERSION)
+
+
+def is_video(it):
+    host = urllib.parse.urlsplit(it["link"]).hostname or ""
+    return host == "youtu.be" or host.endswith("youtube.com")
+
+
+def get_weather(place):
+    """Next few forecast periods and active alerts (National Weather Service)."""
+    base = "https://api.weather.gov/"
+    grid = json.loads(fetch(base + "points/" + place)[0].decode("utf-8"))
+    data = json.loads(fetch(grid["properties"]["forecast"])[0].decode("utf-8"))
+    lines = []
+    for p in data["properties"]["periods"][:3]:
+        text = "%s\u00b0%s, %s" % (p["temperature"],
+                                  p.get("temperatureUnit") or "F",
+                                  p["shortForecast"])
+        rain = (p.get("probabilityOfPrecipitation") or {}).get("value")
+        if rain:
+            text += " (%d%% chance of rain)" % rain
+        lines.append((p["name"], text))
+    alerts = []
+    try:
+        found = json.loads(fetch(base + "alerts/active?point=" + place)[0]
+                           .decode("utf-8"))
+        for a in found.get("features", []):
+            event = a["properties"].get("event")
+            if event and event not in alerts:
+                alerts.append(event)
+    except Exception:
+        pass  # the forecast is still worth printing
+    return {"lines": lines, "alerts": alerts}
 
 
 def read_feeds_file():
@@ -358,6 +413,10 @@ def read_feeds_file():
 
 def fill_story(it):
     """Attach the readable text: from the feed if complete, else the page."""
+    if is_video(it):
+        text = re.sub(r"https?://\S+", "", it["summary"])
+        it["blocks"], it["short"] = [("p", shorten(text, 300))], False
+        return it
     size = lambda b: sum(len(t) for _, t in b)
     blocks = readable(it["body"]) if it["body"] else []
     if size(blocks) < 1200:
@@ -410,6 +469,8 @@ def collect_news(state, now):
                 problems.append("%s: %s" % (name, shorten(str(error), 120)))
             fresh = []
             for it in items:
+                if "/shorts/" in it["link"]:
+                    continue
                 if it["link"] in seen or (it["date"] and it["date"] < cutoff):
                     continue
                 it["source"] = name
@@ -532,13 +593,21 @@ def story_page(it):
     return page(it["title"], "".join(out))
 
 
-def build_epub(path, name, now, sections, mails, held, problems):
+def build_epub(path, name, now, sections, mails, held, problems,
+               weather=None):
     title = "%s \u2013 %s %d" % (name, now.strftime("%a %b"), now.day)
     if now.hour >= 12:
         title += " (PM)"
     files, toc = [], []          # (filename, xhtml), (label, file, children)
     front = ['<h1 class="mast">%s</h1><p class="date">%s %d, %d</p>' % (
         esc(name), now.strftime("%A, %B"), now.day, now.year)]
+
+    if weather:
+        front.append("<h2>Weather</h2>")
+        front += ['<p class="item"><b>Alert: %s</b></p>' % esc(a)
+                  for a in weather["alerts"]]
+        front += ['<p class="item"><b>%s</b>: %s</p>' % (esc(n), esc(t))
+                  for n, t in weather["lines"]]
 
     if mails or held:
         body = ["<h1>Your email</h1>"]
@@ -558,8 +627,32 @@ def build_epub(path, name, now, sections, mails, held, problems):
         files.append(("mail.xhtml", page("Your email", "".join(body))))
         toc.append(("Your email", "mail.xhtml", []))
 
-    count = 0
+    count = lists = 0
     for section, items in sections:
+        videos = [i for i in items if is_video(i)]
+        items = [i for i in items if not is_video(i)]
+        if videos:
+            lists += 1
+            fn = "v%03d.xhtml" % lists
+            body = ["<h1>New videos</h1>"]
+            front.append('<h2><a href="%s">%s: new videos (%d)</a></h2>'
+                         % (fn, esc(section), len(videos)))
+            for v in videos:
+                about = v["blocks"][0][1]
+                body.append('<div class="mail"><h2>%s</h2><p class="by">%s</p>'
+                            '%s<p class="by"><a href="%s">Watch on YouTube</a>'
+                            '</p></div>' % (
+                                esc(v["title"]),
+                                esc(" \u00b7 ".join(x for x in (
+                                    v["source"], stamp(v["date"])) if x)),
+                                "<p>%s</p>" % esc(about) if about else "",
+                                esc(v["link"])))
+                front.append('<p class="item"><b>%s</b>: %s</p>'
+                             % (esc(v["source"]), esc(v["title"])))
+            files.append((fn, page("New videos", "".join(body))))
+            toc.append((section + ": new videos", fn, []))
+        if not items:
+            continue
         kids = []
         front.append("<h2>%s</h2>" % esc(section))
         for it in items:
@@ -654,7 +747,14 @@ def run(deliver=True):
         sys.exit("Not set up yet. Run: python3 kindle-news.py setup")
     state, now = load(STATE, {}), dt.datetime.now().astimezone()
     print("%s  building issue..." % now.strftime("%Y-%m-%d %H:%M"))
+    upgrade_feeds()
     sections, problems = collect_news(state, now)
+    weather = None
+    if cfg.get("weather", WEATHER):
+        try:
+            weather = get_weather(cfg.get("weather", WEATHER))
+        except Exception as e:
+            problems.append("Weather: %s" % shorten(str(e), 120))
     mails, held, ids = [], 0, None
     if cfg.get("include_email", True):
         try:
@@ -667,7 +767,8 @@ def run(deliver=True):
         print("  nothing new, so nothing sent.")
         return
     path = os.path.join(HOME, "news-%s.epub" % now.strftime("%Y-%m-%d-%H%M"))
-    title, count = build_epub(path, cfg["name"], now, sections, mails, held, problems)
+    title, count = build_epub(path, cfg["name"], now, sections, mails, held, problems,
+                              weather)
     os.chmod(path, 0o600)
     print("  %d stories, %d emails: %s" % (count, len(mails), path))
     if not deliver:
