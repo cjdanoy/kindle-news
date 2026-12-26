@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""kindle-news 1.6 - a personal daily newspaper for Kindle.
+"""kindle-news 1.7 - a personal daily newspaper for Kindle.
 
   python3 kindle-news.py setup     first-time setup (asks a few questions)
+  python3 kindle-news.py web       turn on the control panel, show its address and PIN
   python3 kindle-news.py run       build an issue and send it now
+  python3 kindle-news.py run --all same, including stories already sent
   python3 kindle-news.py preview   build an issue, don't send it
   python3 kindle-news.py weekly    send a waiting Weekly Brief now
   python3 kindle-news.py times 06:30        change the daily delivery time
@@ -17,15 +19,19 @@ import datetime as dt
 import email
 import email.policy
 import email.utils
+import fcntl
 import getpass
 import hashlib
+import hmac
 import html
+import http.server
 import imaplib
 import io
 import ipaddress
 import json
 import os
 import re
+import secrets
 import shlex
 import smtplib
 import socket
@@ -33,6 +39,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.parse
@@ -50,7 +57,7 @@ try:
 except ImportError:
     Image = None
 
-VERSION = "1.6"
+VERSION = "1.7"
 HOME = os.path.join(os.path.expanduser("~"), ".kindle-news")
 CONFIG = os.path.join(HOME, "config.json")
 FEEDS = os.path.join(HOME, "feeds.txt")
@@ -100,6 +107,9 @@ BRAND = "Last Night's Internet"  # the name the artwork was drawn for
 
 # The Weekly Brief arrives as an email from you to yourself with this subject.
 BRIEF_SUBJECT = "Weekly Brief for Kindle"
+BRIEF_SECTIONS = ["Top story", "The week ahead", "Needs your attention", "Deliveries",
+                  "Last week", "Worth reading", "TL;DR"]
+SIZES = {"full": 1.0, "medium": 0.5, "small": 0.2}
 
 WEATHER = "30.2672,-97.7431"  # Austin, TX. Override with "weather" in config.json
 
@@ -544,8 +554,8 @@ def fill_story(it):
     return it
 
 
-def collect_news(state, now):
-    rows = read_feeds_file()
+def collect_news(state, now, scale=1.0):
+    rows = [(a, b, c, max(1, round(n * scale))) for a, b, c, n in read_feeds_file()]
     last = state.get("last_run", 0)
     hours = 72 if not last else min(96, max(36, (now.timestamp() - last) / 3600 + 12))
     cutoff = now - dt.timedelta(hours=hours)
@@ -672,11 +682,13 @@ def open_mail(cfg):
 def collect_mail(cfg, state):
     """Newest Primary-tab mail. Never marks anything as read."""
     box = open_mail(cfg)
+    gap = (time.time() - state["last_run"]) / 86400 if state.get("last_run") else 1
+    days = min(7, max(1, int(gap + 0.9)))  # reach back over skipped days
     mails, held, ids = [], 0, []
     try:
         box.select("INBOX", readonly=True)
         _, found = box.uid("SEARCH", "X-GM-RAW",
-                           '"category:primary newer_than:1d"')
+                           '"category:primary newer_than:%dd"' % days)
         done = set(state.get("mail", []))
         ids = [u.decode() for u in (found[0] or b"").split()]
         for uid in reversed([u for u in ids if u not in done]):
@@ -1205,14 +1217,48 @@ def send(cfg, path, title):
         s.send_message(m)
 
 
-def run(deliver=True):
+def paused_until(cfg, now):
+    """'' when not paused, 'forever', or the date the paper comes back."""
+    until = cfg.get("paused") or ""
+    return until if until == "forever" or until > now.date().isoformat() else ""
+
+
+def due_on(cfg, state, day):
+    """Is `day` one of the days the daily paper goes out?"""
+    if (day.weekday() + 1) % 7 not in (cfg.get("days") or range(7)):
+        return False
+    last, every = state.get("last_day"), cfg.get("every", 1)
+    if every < 2 or not last:
+        return True
+    y, m, d = (int(x) for x in last.split("-"))
+    gap = (day - dt.date(y, m, d)).days
+    return gap <= 0 or gap >= every
+
+
+def one_at_a_time():
+    """Stop two copies from sending at once. Keep the result until done."""
+    lock = open(os.path.join(HOME, "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit("  already busy sending something.")
+    return lock
+
+
+def run(deliver=True, scheduled=False, everything=False):
     cfg = load(CONFIG, None)
     if cfg is None:
         sys.exit("Not set up yet. Run: python3 kindle-news.py setup")
     state, now = load(STATE, {}), dt.datetime.now().astimezone()
+    if scheduled and (paused_until(cfg, now) or not cfg.get("daily", True)
+                      or not due_on(cfg, state, now.date())):
+        print("%s  no paper today, as asked." % now.strftime("%Y-%m-%d %H:%M"))
+        return
+    if everything:
+        state = {k: v for k, v in state.items() if k == "last_day"}
     print("%s  building issue..." % now.strftime("%Y-%m-%d %H:%M"))
     upgrade_feeds()
-    sections, problems = collect_news(state, now)
+    sections, problems = collect_news(state, now, SIZES.get(cfg.get("size"), 1.0))
     weather = None
     if cfg.get("weather", WEATHER):
         try:
@@ -1245,6 +1291,8 @@ def run(deliver=True):
             if t > now.timestamp() - 60 * 86400}
     seen.update((i["link"], now.timestamp()) for _, its in sections for i in its)
     state.update(seen=seen, last_run=now.timestamp())
+    if scheduled:
+        state["last_day"] = now.date().isoformat()
     if ids is not None:
         state["mail"] = ids
     save(STATE, state)
@@ -1254,19 +1302,34 @@ def run(deliver=True):
     print("  sent to your Kindle.")
 
 
-def weekly():
+def brief_ready(cfg, written, now):
+    """Has the chosen delivery day and hour come round since it was written?"""
+    written = written.astimezone(now.tzinfo)
+    wait = (cfg.get("weekly_day", 0) - (written.weekday() + 1)) % 7
+    at = (written + dt.timedelta(days=wait)).replace(
+        hour=cfg.get("weekly_hour", 18), minute=0, second=0, microsecond=0)
+    return now >= at
+
+
+def weekly(scheduled=False, again=False):
     """Send the newest Weekly Brief, once."""
     cfg = load(CONFIG, None)
     if cfg is None:
         sys.exit("Not set up yet. Run: python3 kindle-news.py setup")
-    if not cfg.get("weekly", True):
+    now = dt.datetime.now().astimezone()
+    if scheduled and (paused_until(cfg, now) or not cfg.get("weekly", True)):
         return
     found = find_brief(cfg)
-    if not found or load(WEEKLY, {}).get("sent") == found[0]:
+    if not found or (not again and load(WEEKLY, {}).get("sent") == found[0]):
         print("  no new Weekly Brief waiting.")
         return
     key, date, source = found
+    if scheduled and date and not brief_ready(cfg, date, now):
+        print("  the Weekly Brief is waiting for its delivery day.")
+        return
+    skip = {s.lower() for s in cfg.get("weekly_skip", [])}
     sections = tidy_sections(source)
+    sections = [s for s in sections if s[0].lower() not in skip] or sections
     if not sections:
         print("  the Weekly Brief email was empty, so nothing sent.")
         return
@@ -1298,19 +1361,42 @@ def parse_times(text):
     return out
 
 
-def schedule(times):
+def read_crontab():
     got = subprocess.run(["crontab", "-l"], stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, universal_newlines=True)
     if got.returncode and "no crontab" not in got.stderr.lower():
         raise RuntimeError(got.stderr.strip())
-    keep = [l for l in got.stdout.splitlines() if "# kindle-news" not in l]
+    return got.stdout.splitlines()
+
+
+def get_times(cfg):
+    """Delivery times as (hour, minute); older versions kept them only in cron."""
+    times = [t for x in cfg.get("times", []) for t in parse_times(x)]
+    if not times:
+        for l in read_crontab():
+            m = re.match(r"^(\d+) (\d+) \* \* \* .* run .*# kindle-news$", l)
+            if m:
+                times.append((int(m.group(2)), int(m.group(1))))
+    return times or [(6, 30)]
+
+
+def schedule(cfg):
+    keep = [l for l in read_crontab() if "# kindle-news" not in l]
     line = lambda when, what: "%s %s # kindle-news" % (
         when, ("%s %s %s >> %s 2>&1" % (
             shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__)),
             what, shlex.quote(LOG))).replace("%", r"\%"))
-    keep += [line("%d %d * * *" % (m, h), "run") for h, m in times]
-    # Look for the Weekly Brief through Sunday evening; "run" catches stragglers.
-    keep.append(line("5,35 18-22 * * 0", "weekly"))
+    days = cfg.get("days") or list(range(7))
+    days = "*" if len(days) == 7 else ",".join(str(d) for d in days)
+    keep += [line("%d %d * * %s" % (m, h, days), "run --scheduled")
+             for h, m in get_times(cfg)]
+    # Look for the Weekly Brief through the evening; the daily run catches stragglers.
+    keep.append(line("5,35 %d-23 * * %d" % (cfg.get("weekly_hour", 18),
+                                           cfg.get("weekly_day", 0)),
+                     "weekly --scheduled"))
+    if cfg.get("web_pin"):
+        keep.append(line("@reboot", "serve"))
+        keep.append(line("*/10 * * * *", "serve"))  # back up if it ever stops
     subprocess.run(["crontab", "-"], input="\n".join(keep) + "\n",
                    universal_newlines=True, check=True)
 
@@ -1340,38 +1426,548 @@ def setup():
                                lambda a: a.lower() in ("y", "n")).lower() == "y"
     print("This machine's clock says %s." % time.strftime("%H:%M %Z"))
     times = parse_times(ask("Delivery time, 24-hour (add more with commas)",
-                            "06:30", parse_times))
+                            ",".join("%02d:%02d" % t for t in get_times(old)),
+                            parse_times))
+    cfg["times"] = ["%02d:%02d" % t for t in times]
     save(CONFIG, cfg)
     if not os.path.exists(FEEDS):
         with open(FEEDS, "w", encoding="utf-8") as f:
             f.write(DEFAULT_FEEDS)
-    schedule(times)
+    schedule(cfg)
     print("\nScheduled. Sending your first issue now (takes a minute or so)...")
     run()
-    print("\nDone! Change your feeds any time with: nano " + FEEDS)
+    print("\nDone! For a control panel you can open in a browser, run:\n"
+          "  python3 %s web" % shlex.quote(os.path.abspath(__file__)))
+
+
+# ---------- control panel ----------
+
+PANEL_CSS = """*{box-sizing:border-box}
+body{margin:0;background:#e9e6df;color:#111;font:17px/1.4 Georgia,serif}
+main{max-width:640px;margin:0 auto;background:#fff;min-height:100vh;padding-bottom:3em}
+main>img{display:block;width:100%}form,.pad{padding:0 18px}
+h2{margin:1.8em 0 .8em;border-bottom:4px solid #111;font-size:1em}
+.tag{background:#111;color:#fff;font:bold .95em/1 Impact,"Arial Narrow",sans-serif;
+letter-spacing:.06em;text-transform:uppercase;padding:.35em .6em;display:inline-block}
+label.row{display:flex;justify-content:space-between;align-items:center;gap:14px;
+min-height:48px;border-bottom:1px dashed #999;padding:6px 0;cursor:pointer}
+label.row small,.note{color:#555;font-size:.85em}label.row span{flex:1}
+.note{margin:.5em 0}input,select,button{font:inherit;color:#111}
+select,input[type=time],input[type=number],input[type=text],input[type=url],
+input[type=password]{border:2px solid #111;background:#fff;padding:8px;min-height:44px;
+border-radius:0;max-width:100%}
+input[type=number]{width:4.4em}.wide{width:100%;margin:.3em 0}
+input[type=checkbox].sw{appearance:none;-webkit-appearance:none;width:58px;height:32px;
+border:3px solid #111;background:#fff;position:relative;flex:none;margin:0;cursor:pointer}
+input.sw:before{content:"";position:absolute;left:3px;top:3px;width:20px;height:20px;
+background:#111}input.sw:checked{background:#111}
+input.sw:checked:before{left:29px;background:#fff}
+input[type=radio]{width:24px;height:24px;accent-color:#111;flex:none;margin:0}
+.days{display:flex;flex-wrap:wrap;gap:6px;margin:.4em 0 1em}
+.days label{border:2px solid #111;padding:9px 10px;cursor:pointer;min-height:44px}
+.days input{accent-color:#111;width:18px;height:18px;vertical-align:-3px}
+button{border:3px solid #111;background:#fff;padding:12px 16px;font-weight:bold;
+min-height:48px;cursor:pointer;margin:.3em .3em .3em 0}
+button.go{background:#111;color:#fff;width:100%;font-size:1.1em;margin:1.2em 0 0}
+:focus-visible{outline:3px solid #06c;outline-offset:2px}
+.msg{background:#111;color:#fff;padding:12px 18px;margin:0;font-weight:bold}
+.status{border:4px solid #111;margin:18px;padding:12px 16px}.status p{margin:.2em 0}
+.big{font:1.5em/1.15 Impact,"Arial Narrow",sans-serif}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.75em;background:#f3f1ec;padding:10px}
+summary{cursor:pointer;min-height:44px;padding:10px 0;font-weight:bold}
+"""
+DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+
+def option(value, label, current):
+    return '<option value="%s"%s>%s</option>' % (
+        esc(str(value)), " selected" if str(value) == str(current) else "", esc(label))
+
+
+def switch(name, label, on, note=""):
+    return ('<label class="row"><span>%s%s</span><input type="checkbox" class="sw" '
+            'name="%s" value="1"%s></label>' % (
+                esc(label), "<br><small>%s</small>" % esc(note) if note else "",
+                esc(name), " checked" if on else ""))
+
+
+def clock(h, m=0):
+    return "%d:%02d %s" % (h % 12 or 12, m, "AM" if h < 12 else "PM")
+
+
+def feed_id(url):
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
+
+
+def feed_rows():
+    """Every feed in feeds.txt, including ones switched off with a #."""
+    rows = []
+    with open(FEEDS, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            on = not line.startswith("#")
+            parts = [p.strip() for p in line.lstrip("# ").split("|")]
+            if len(parts) >= 3 and parts[2].startswith("http"):
+                limit = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 5
+                rows.append([on] + parts[:3] + [limit])
+    return rows
+
+
+def save_feeds(rows):
+    text = DEFAULT_FEEDS.split("\n\n")[0] + "\n\n" + "".join(
+        "%s%s | %s | %s | %d\n" % ("" if on else "# ", section, name, url, limit)
+        for on, section, name, url, limit in rows)
+    tmp = FEEDS + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, FEEDS)
+
+
+def next_issue(cfg, state, now):
+    """When the next daily issue is due, or None."""
+    until = paused_until(cfg, now)
+    if until == "forever" or not cfg.get("daily", True):
+        return None
+    for ahead in range(0, 40):
+        day = now.date() + dt.timedelta(days=ahead)
+        if (until and day.isoformat() < until) or not due_on(cfg, state, day):
+            continue
+        for h, m in sorted(get_times(cfg)):
+            at = now.replace(year=day.year, month=day.month, day=day.day, hour=h,
+                             minute=m, second=0, microsecond=0)
+            if at > now:
+                return at
+    return None
+
+
+def panel_page(cfg, message=""):
+    state, now = load(STATE, {}), dt.datetime.now().astimezone()
+    until, coming = paused_until(cfg, now), next_issue(cfg, state, now)
+    if until:
+        head = "Paused" if until == "forever" else "Paused until " + until
+    elif coming:
+        head = "Next paper: %s, %s" % (coming.strftime("%A"), clock(coming.hour, coming.minute))
+    else:
+        head = "Daily paper is off"
+    last = state.get("last_run")
+    last = stamp(dt.datetime.fromtimestamp(last, dt.timezone.utc)) if last else "never"
+    days, every = cfg.get("days") or list(range(7)), cfg.get("every", 1)
+    freq = "days" if len(days) < 7 else {2: "other", 3: "third"}.get(every, "daily")
+    times = sorted(get_times(cfg))
+    tval = lambda i: "%02d:%02d" % times[i] if len(times) > i else ""
+    skip = cfg.get("weekly_skip", [])
+    out = ['<img src="/mast.png" alt="Last Night\'s Internet">']
+    if message:
+        out.append('<p class="msg" role="status">%s</p>' % esc(message))
+    out.append('<div class="status"><p class="big">%s</p><p>Last sent: %s</p></div>'
+               % (esc(head), esc(last)))
+    out.append('<form method="post" action="/save"><h2>%s</h2>' % tag("Too much?"))
+    out.append('<label class="row"><span>Pause everything</span><select name="paused">%s'
+               '</select></label>' % "".join(
+                   ([option("keep", "Until " + until, "keep")]
+                    if until and until != "forever" else []) +
+                   [option("", "No, keep it coming", "" if not until else "x"),
+                    option("3", "For 3 days", ""), option("7", "For a week", "x"),
+                    option("14", "For 2 weeks", "x"),
+                    option("forever", "Until I turn it back on", until)]))
+    out.append('<label class="row"><span>Paper size</span><select name="size">%s</select>'
+               '</label>' % "".join(option(v, l, cfg.get("size", "full")) for v, l in (
+                   ("full", "Full"), ("medium", "About half"), ("small", "Just a few"))))
+    out.append("<h2>%s</h2>" % tag("Daily paper"))
+    out.append(switch("daily", "Send the daily paper", cfg.get("daily", True)))
+    for value, label in (("daily", "Every day"), ("other", "Every other day"),
+                         ("third", "Every 3 days"), ("days", "Only on the days I pick")):
+        out.append('<label class="row"><span>%s</span><input type="radio" name="freq" '
+                   'value="%s"%s></label>' % (label, value,
+                                              " checked" if freq == value else ""))
+    out.append('<div class="days">%s</div>' % "".join(
+        '<label><input type="checkbox" name="day" value="%d"%s> %s</label>'
+        % (n, " checked" if n in days else "", d[:3]) for n, d in enumerate(DAYS)))
+    out.append('<label class="row"><span>Delivery time</span><input type="time" '
+               'name="time1" value="%s" required></label>' % tval(0))
+    out.append('<label class="row"><span>Second delivery<br><small>Leave blank for one '
+               'a day</small></span><input type="time" name="time2" value="%s"></label>'
+               % tval(1))
+    out.append(switch("include_email", "Email previews", cfg.get("include_email", True)))
+    out.append(switch("pictures", "Pictures", cfg.get("pictures", True)))
+    out.append(switch("weather", "Weather", bool(cfg.get("weather", WEATHER))))
+    out.append("<h2>%s</h2>" % tag("Weekly Brief"))
+    out.append(switch("weekly", "Send the Weekly Brief", cfg.get("weekly", True)))
+    out.append('<label class="row"><span>Deliver on</span><select name="weekly_day">%s'
+               '</select></label>' % "".join(option(n, d, cfg.get("weekly_day", 0))
+                                             for n, d in enumerate(DAYS)))
+    out.append('<label class="row"><span>From</span><select name="weekly_hour">%s'
+               '</select></label>' % "".join(option(h, clock(h), cfg.get("weekly_hour", 18))
+                                             for h in range(5, 23)))
+    out.append('<p class="note">Claude writes it on Sundays at 5:42 PM. Pick an '
+               'earlier Sunday time and it goes out as soon as it is ready.</p><p><b>Sections to keep</b></p>')
+    for s in BRIEF_SECTIONS:
+        out.append(switch("sec:" + s, s, s not in skip))
+    out.append('<button class="go">Save settings</button></form>')
+
+    out.append('<form method="post" action="/send"><h2>%s</h2>'
+               '<button name="what" value="run">Send what\'s new</button>'
+               '<button name="what" value="full">Send a full issue</button>'
+               '<button name="what" value="weekly">Send the latest Weekly Brief</button>'
+               '<p class="note">These work even while paused.</p></form>' % tag("Send now"))
+
+    out.append('<form method="post" action="/feeds"><h2>%s</h2>' % tag("Sources"))
+    for on, section, name, url, limit in feed_rows():
+        i = feed_id(url)
+        out.append('<label class="row"><span>%s<br><small>%s</small></span>'
+                   '<input type="number" name="max:%s" value="%d" min="1" max="30" '
+                   'aria-label="Most stories from %s"><input type="checkbox" class="sw" '
+                   'name="on:%s" value="1"%s></label>' % (
+                       esc(name), esc(section), i, limit, esc(name), i,
+                       " checked" if on else ""))
+    out.append('<p class="note">The number is the most stories you get from that source.'
+               '</p><button class="go">Save sources</button></form>')
+    names = sorted({r[1] for r in feed_rows()})
+    out.append('<form method="post" action="/addfeed"><details><summary>Add a source'
+               '</summary><input class="wide" type="url" name="url" required '
+               'placeholder="Feed address (https://...)" aria-label="Feed address">'
+               '<input class="wide" type="text" name="name" required maxlength="40" '
+               'placeholder="Name" aria-label="Name"><input class="wide" type="text" '
+               'name="section" required maxlength="40" list="secs" '
+               'placeholder="Section" aria-label="Section"><datalist id="secs">%s'
+               '</datalist><button>Test it and add it</button></details></form>'
+               % "".join('<option value="%s">' % esc(n) for n in names))
+    try:
+        with open(LOG, encoding="utf-8", errors="replace") as f:
+            tail = f.read()[-1800:]
+    except FileNotFoundError:
+        tail = "Nothing yet."
+    out.append('<div class="pad"><details><summary>Recent activity</summary><pre>%s</pre>'
+               '</details><form method="post" action="/logout" style="padding:0">'
+               '<button>Log out</button></form><p class="note">kindle-news %s</p></div>'
+               % (html.escape(tail), VERSION))
+    return "".join(out)
+
+
+def login_page(message=""):
+    return ('<img src="/mast.png" alt="Last Night\'s Internet">%s<form method="post" '
+            'action="/login"><h2>%s</h2><input class="wide" type="password" name="pin" '
+            'inputmode="numeric" autocomplete="current-password" aria-label="PIN" '
+            'placeholder="PIN" autofocus required><button class="go">Let me in</button>'
+            '<p class="note">Forgot it? Run <b>python3 ~/kindle-news.py web</b> on the '
+            'Pi.</p></form>' % (
+                '<p class="msg" role="alert">%s</p>' % esc(message) if message else "",
+                tag("Who goes there?")))
+
+
+def apply_settings(cfg, form):
+    """Update cfg from the submitted form. Returns an error message or ''."""
+    one = lambda k: (form.get(k) or [""])[0]
+    times = [parse_times(one(k)[:5]) for k in ("time1", "time2") if one(k)]
+    if not times or not all(times):
+        return "Pick a delivery time."
+    freq = one("freq")
+    days = sorted({int(d) for d in form.get("day", []) if d in "0123456" and d})
+    if freq == "days" and not days:
+        return "Pick at least one day, or choose another schedule."
+    paused = one("paused")
+    if paused in ("3", "7", "14"):
+        cfg["paused"] = (dt.date.today() + dt.timedelta(days=int(paused))).isoformat()
+    elif paused in ("", "forever"):
+        cfg["paused"] = paused
+    cfg["times"] = sorted({"%02d:%02d" % t[0] for t in times})
+    cfg["days"] = days if freq == "days" else list(range(7))
+    cfg["every"] = {"other": 2, "third": 3}.get(freq, 1)
+    if one("size") in SIZES:
+        cfg["size"] = one("size")
+    for key in ("daily", "include_email", "pictures", "weekly"):
+        cfg[key] = bool(one(key))
+    if not one("weather"):
+        if cfg.get("weather", WEATHER):
+            cfg["weather_place"] = cfg.get("weather", WEATHER)
+        cfg["weather"] = ""
+    elif not cfg.get("weather", WEATHER):
+        cfg["weather"] = cfg.get("weather_place") or WEATHER
+    if one("weekly_day") in list("0123456"):
+        cfg["weekly_day"] = int(one("weekly_day"))
+    if one("weekly_hour").isdigit() and 5 <= int(one("weekly_hour")) <= 22:
+        cfg["weekly_hour"] = int(one("weekly_hour"))
+    cfg["weekly_skip"] = [s for s in BRIEF_SECTIONS if not one("sec:" + s)]
+    return ""
+
+
+def background(*args):
+    """Start this script again on its own, writing to the log."""
+    with open(LOG, "a") as log:
+        return subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__)] + list(args), stdout=log,
+            stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+class Panel(http.server.BaseHTTPRequestHandler):
+    server_version, sys_version, timeout = "kindle-news", "", 20
+    tries, images, gate = {}, {}, threading.Lock()
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, body, code=200, kind="text/html; charset=utf-8", extra=()):
+        if isinstance(body, str):
+            body = ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta '
+                    'name="viewport" content="width=device-width,initial-scale=1">'
+                    '<title>Last Night\'s Internet</title><link rel="icon" '
+                    'href="/icon.png"><style>%s</style></head><body><main>%s</main>'
+                    '</body></html>' % (PANEL_CSS, body)).encode("utf-8")
+        self.send_response(code)
+        for k, v in (("Content-Type", kind), ("Content-Length", str(len(body))),
+                     ("X-Frame-Options", "DENY"), ("Referrer-Policy", "same-origin"),
+                     ("X-Content-Type-Options", "nosniff"),
+                     ("Content-Security-Policy", "default-src 'none'; img-src 'self'; "
+                      "style-src 'unsafe-inline'; form-action 'self'; "
+                      "frame-ancestors 'none'")) + tuple(extra):
+            self.send_header(k, v)
+        if kind.startswith("text/html"):
+            self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def go_home(self, note="", extra=()):
+        self.reply(b"", 303, extra=(("Location", "/" + ("?m=" + note if note else "")),)
+                   + tuple(extra))
+
+    def at_home(self):
+        """Only devices on the home network or its VPN may connect."""
+        ip = ipaddress.ip_address(self.client_address[0].split("%")[0])
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        return not ip.is_global
+
+    def token(self, cfg):
+        return hmac.new(cfg["web_key"].encode(), cfg["web_pin"].encode(),
+                        hashlib.sha256).hexdigest()
+
+    def signed_in(self, cfg):
+        m = re.search(r"(?:^|;\s*)kn=([0-9a-f]{64})", self.headers.get("Cookie") or "")
+        return bool(m) and hmac.compare_digest(m.group(1), self.token(cfg))
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if not self.at_home():
+            return self.reply("<p>No.</p>", 403)
+        if path == "/ping":
+            return self.reply(b"kindle-news", kind="text/plain")
+        if path in ("/mast.png", "/icon.png"):
+            if path not in self.images:
+                art, width = {"/mast.png": (ART_MAST, 1200),
+                              "/icon.png": (ART_ICON, 360)}[path]
+                self.images[path] = png_1bit(art_rows(art, width), width)
+            return self.reply(self.images[path], kind="image/png")
+        if path != "/":
+            return self.reply("<p class='pad'>Nothing here.</p>", 404)
+        cfg = load(CONFIG, {})
+        if not self.signed_in(cfg):
+            return self.reply(login_page())
+        code = urllib.parse.parse_qs(self.path.partition("?")[2]).get("m", [""])[0]
+        self.reply(panel_page(cfg, MESSAGES.get(code, "")))
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        if not self.at_home():
+            return self.reply("<p>No.</p>", 403)
+        origin = self.headers.get("Origin")
+        if origin and origin != "null" and \
+                urllib.parse.urlsplit(origin).netloc != self.headers.get("Host"):
+            return self.reply("<p>No.</p>", 403)
+        size = self.headers.get("Content-Length") or "0"
+        if not size.isdigit() or int(size) > 100000:
+            return self.reply("<p>Too big.</p>", 413)
+        form = urllib.parse.parse_qs(self.rfile.read(int(size)).decode("utf-8", "replace"))
+        one = lambda k: (form.get(k) or [""])[0].strip()
+        with self.gate:
+            cfg = load(CONFIG, {})
+            if self.path == "/login":
+                return self.login(cfg, one("pin"))
+            if not self.signed_in(cfg):
+                return self.reply(login_page("Log in first."), 403)
+            if self.path == "/save":
+                error = apply_settings(cfg, form)
+                if error:
+                    return self.reply(panel_page(load(CONFIG, {}), error))
+                save(CONFIG, cfg)
+                try:
+                    schedule(cfg)
+                except Exception as e:
+                    return self.reply(panel_page(cfg, "Saved, but the schedule didn't "
+                                                 "update: " + shorten(str(e), 120)))
+                return self.go_home("saved")
+            if self.path == "/send":
+                what = {"run": ["run"], "full": ["run", "--all"],
+                        "weekly": ["weekly", "--again"]}.get(one("what"))
+                if what:
+                    background(*what)
+                    return self.go_home("weekly" if what[0] == "weekly" else "sending")
+            if self.path == "/feeds":
+                rows = feed_rows()
+                for row in rows:
+                    i = feed_id(row[3])
+                    if "max:" + i in form:
+                        row[0] = bool(one("on:" + i))
+                        if one("max:" + i).isdigit():
+                            row[4] = min(30, max(1, int(one("max:" + i))))
+                save_feeds(rows)
+                return self.go_home("feeds")
+            if self.path == "/logout":
+                return self.go_home(extra=(("Set-Cookie", "kn=; Max-Age=0; Path=/"),))
+        if self.path == "/addfeed":
+            return self.add_feed(cfg, one("url"), one("name"), one("section"))
+        self.reply("<p class='pad'>Nothing here.</p>", 404)
+
+    def login(self, cfg, pin):
+        ip, now = self.client_address[0], time.time()
+        recent = [t for t in self.tries.get(ip, []) if now - t < 300]
+        if len(recent) >= 5:
+            return self.reply(login_page("Too many tries. Wait 5 minutes."), 429)
+        if not hmac.compare_digest(pin.encode(), cfg["web_pin"].encode()):
+            self.tries[ip] = recent + [now]
+            return self.reply(login_page("Wrong PIN."), 403)
+        self.tries.pop(ip, None)
+        self.go_home(extra=(("Set-Cookie", "kn=%s; Max-Age=31536000; Path=/; HttpOnly; "
+                             "SameSite=Strict" % self.token(cfg)),))
+
+    def add_feed(self, cfg, url, name, section):
+        name, section = (clean(x.replace("|", "/").lstrip("# ")) for x in (name, section))
+        url = clean(url)
+        if not name or not section or "|" in url or " " in url:
+            return self.reply(panel_page(cfg, "Fill in all three boxes."))
+        if any(r[3] == url for r in feed_rows()):
+            return self.reply(panel_page(cfg, "You already have that one."))
+        try:
+            found = len(parse_feed(fetch(url)[0]))
+        except Exception:
+            found = 0
+        if not found:
+            return self.reply(panel_page(cfg, "That address isn't a feed I can read. "
+                                         "Try the site's RSS link."))
+        with self.gate:
+            rows = feed_rows()
+            at = max([n for n, r in enumerate(rows) if r[1] == section] or [len(rows)])
+            rows.insert(at + 1, [True, section, name, url, 5])
+            save_feeds(rows)
+        self.go_home("added")
+
+
+MESSAGES = {
+    "saved": "Saved. Fife yeah.", "feeds": "Sources saved.",
+    "added": "Source added.",
+    "sending": "On it. Give it a few minutes, then sync your Kindle.",
+    "weekly": "Sending the latest Weekly Brief, if there is one from this week."}
+
+
+def panel_running(port):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/ping" % port, timeout=4) as r:
+            return r.read(20) == b"kindle-news"
+    except Exception:
+        return False
+
+
+def serve():
+    """Run the control panel. Exits quietly if it is already running."""
+    cfg = load(CONFIG, {})
+    if not cfg.get("web_pin") or panel_running(cfg["web_port"]):
+        return
+    me = os.path.abspath(__file__)
+    started = os.stat(me).st_mtime
+    server = http.server.ThreadingHTTPServer(("", cfg["web_port"]), Panel)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    while True:  # restart into a new version after an update
+        time.sleep(3)
+        try:
+            if os.stat(me).st_mtime != started:
+                started = os.stat(me).st_mtime
+                with open(me, encoding="utf-8") as f:
+                    compile(f.read(), me, "exec")
+                server.shutdown()
+                server.server_close()
+                os.execv(sys.executable, [sys.executable, me, "serve"])
+        except (OSError, SyntaxError, ValueError):
+            pass
+
+
+def web():
+    """Turn the control panel on and say where it is."""
+    cfg = load(CONFIG, None)
+    if cfg is None:
+        sys.exit("Not set up yet. Run: python3 kindle-news.py setup")
+    upgrade_feeds()
+    cfg.setdefault("web_pin", "%06d" % secrets.randbelow(1000000))
+    cfg.setdefault("web_key", secrets.token_hex(32))
+    cfg["times"] = ["%02d:%02d" % t for t in get_times(cfg)]
+    port = cfg.get("web_port", 8765)
+    if not panel_running(port):
+        for port in range(port, port + 20):
+            try:
+                with socket.socket() as s:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    s.bind(("", port))
+                break
+            except OSError:
+                continue
+    cfg["web_port"] = port
+    save(CONFIG, cfg)
+    schedule(cfg)
+    if not panel_running(port):
+        background("serve")
+        for _ in range(20):
+            time.sleep(0.5)
+            if panel_running(port):
+                break
+        else:
+            sys.exit("The panel didn't start. Look at " + LOG)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.0.2.1", 9))
+            ip = s.getsockname()[0]
+        except OSError:
+            ip = socket.gethostname()
+    print("Your control panel is on.\n\n  Address:  http://%s:%d\n  PIN:      %s\n\n"
+          "It works on your home network and starts by itself after a reboot."
+          % (ip, port, cfg["web_pin"]))
 
 
 def main():
-    command = sys.argv[1] if len(sys.argv) == 2 else ""
-    if len(sys.argv) == 3 and sys.argv[1] == "times":
-        times = parse_times(sys.argv[2])
+    args = sys.argv[1:]
+    command, flags = (args or [""])[0], set(args[1:])
+    if command == "times" and len(args) == 2:
+        times = parse_times(args[1])
         if not times:
             sys.exit("Use 24-hour times, like 06:30 or 06:30,17:30")
-        schedule(times)
-        print("The paper now goes out every day at " + " and ".join(
-            "%02d:%02d" % t for t in times) + ".\nThe Weekly Brief goes out on Sunday evenings.")
+        cfg = load(CONFIG, None)
+        if cfg is None:
+            sys.exit("Not set up yet. Run: python3 kindle-news.py setup")
+        cfg["times"] = ["%02d:%02d" % t for t in times]
+        save(CONFIG, cfg)
+        schedule(cfg)
+        print("Delivery time is now " + " and ".join("%02d:%02d" % t for t in times) + ".")
         return
-    if command not in ("setup", "run", "preview", "weekly"):
+    if command not in ("setup", "run", "preview", "weekly", "web", "serve") or \
+            flags - {"--scheduled", "--all", "--again"}:
         sys.exit(__doc__)
     try:
         if command == "setup":
             setup()
-        elif command == "weekly":
-            weekly()
+        elif command == "web":
+            web()
+        elif command == "serve":
+            serve()
         else:
-            run(deliver=command == "run")
-            if command == "run":
-                weekly()
+            os.makedirs(HOME, mode=0o700, exist_ok=True)
+            lock = one_at_a_time()
+            timed = "--scheduled" in flags
+            if command == "weekly":
+                weekly(timed, "--again" in flags)
+            else:
+                run(command == "run", timed, "--all" in flags)
+                if timed:
+                    weekly(True)
+            lock.close()
     except (KeyboardInterrupt, EOFError):
         sys.exit("\nStopped.")
     except Exception:
