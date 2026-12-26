@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""kindle-news 1.8 - a personal daily newspaper for Kindle.
+"""kindle-news 1.9 - a personal daily newspaper for Kindle.
 
   python3 kindle-news.py setup     first-time setup (asks a few questions)
   python3 kindle-news.py web       turn on the control panel, show its address and PIN
@@ -57,7 +57,7 @@ try:
 except ImportError:
     Image = None
 
-VERSION = "1.8"
+VERSION = "1.9"
 HOME = os.path.join(os.path.expanduser("~"), ".kindle-news")
 CONFIG = os.path.join(HOME, "config.json")
 FEEDS = os.path.join(HOME, "feeds.txt")
@@ -995,6 +995,13 @@ font-weight:bold;text-transform:uppercase;letter-spacing:.06em}
 .form{border-collapse:collapse;width:100%;margin:0 0 1em}
 .form th,.form td{border:2px solid #000;padding:.4em .5em;text-align:left;vertical-align:top}
 .form th{width:32%;text-transform:uppercase;font-size:.8em;letter-spacing:.04em}
+.jump{border-collapse:collapse;width:100%;margin:0 0 1em;page-break-inside:avoid;
+break-inside:avoid}
+.jump td{border:2px solid #000;width:50%;padding:.55em .5em;font-weight:bold;
+font-size:.85em;text-align:left;vertical-align:middle}
+.jump a,.bar a{text-decoration:none;color:inherit}
+.bar{font-family:sans-serif;font-size:.8em;font-weight:bold;margin:0 0 1em;
+padding:0 0 .5em;border-bottom:1px solid}
 .end{text-align:center;font-family:monospace;margin:1.8em 0 0}
 .end img{width:28%;height:auto}
 nav ol{margin:0;padding-left:1.2em;list-style:none}nav li{margin:0 0 .3em}
@@ -1024,14 +1031,23 @@ def pic_tag(pics, url, about="Picture"):
         pics[url][0], esc(about))
 
 
+def jump(links):
+    """A two-column grid of big links, for hopping between sections."""
+    cells = ['<td><a href="%s">%s</a></td>' % (to, esc(label)) for label, to in links]
+    if len(cells) % 2:
+        cells.append("<td></td>")
+    return '<table class="jump">%s</table>' % "".join(
+        "<tr>%s%s</tr>" % tuple(cells[n:n + 2]) for n in range(0, len(cells), 2))
+
+
 def boxed(parts):
     """Give every headed section of a page its own thick ruled box."""
     out, inside = [], False
     for x in parts:
-        if x.startswith(("<h2>", '<div class="end"')):
+        if x.startswith(("<h2", '<div class="end"')):
             if inside:
                 out.append("</div>")
-            inside = x.startswith("<h2>")
+            inside = x.startswith("<h2")
             if inside:
                 x = '<div class="box">' + x
         out.append(x)
@@ -1082,7 +1098,7 @@ def story_page(it, pics, section=""):
             out.append("<%s>%s</%s>" % (t, body, t))
     links = [("Original story", it["link"]), ("Comments", it["comments"])]
     links = ['<a href="%s">%s</a>' % (esc(u), n) for n, u in links
-             if u.startswith("http")] + ['<a href="front.xhtml">Front page</a>']
+             if u.startswith("http")]
     out.append('<p class="more">%s%s</p>' % (
         "Only a summary was available. " if it["short"] else "",
         " \u00b7 ".join(links)))
@@ -1134,6 +1150,13 @@ def build_epub(path, name, now, sections, mails, held, problems,
         sections = [(WX, [])] + sections
 
     count, lists, short = 0, 0, []
+    marks, home, brief = [], {}, {}   # sections; where each page is listed
+
+    def head(label, first, text=None):
+        """Start a section on the front page and remember where it is."""
+        marks.append((label, "sec%d" % len(marks), first))
+        front.append('<h2 id="%s">%s</h2>' % (marks[-1][1], text or tag(label)))
+
     for section, items in sections:
         videos = [i for i in items if is_video(i)]
         items = [i for i in items if not is_video(i)]
@@ -1141,9 +1164,9 @@ def build_epub(path, name, now, sections, mails, held, problems,
             lists += 1
             fn = "v%03d.xhtml" % lists
             body = ['<p class="kick">%s</p><h1>New videos</h1>' % tag(section)]
-            front.append('<h2><span class="tag"><a href="%s">%s: new videos (%d)'
-                         '</a></span></h2>'
-                         % (fn, esc(section), len(videos)))
+            head(section, fn, '<span class="tag"><a href="%s">%s: new videos (%d)'
+                 '</a></span>' % (fn, esc(section), len(videos)))
+            home[fn] = marks[-1][1]
             for v in videos:
                 about = v["blocks"][0][1]
                 body.append('<div class="card"><h2>%s</h2><p class="by">%s</p>'
@@ -1166,40 +1189,49 @@ def build_epub(path, name, now, sections, mails, held, problems,
         if not items and not kids:
             continue
         if kids or items != [lead]:
-            front.append("<h2>%s</h2>" % tag(section))
+            head(section, kids[0][1] if kids else "s%03d.xhtml" % (count + 1))
+        else:
+            marks.append((section, "f-s%03d" % (count + 1), "s%03d.xhtml" % (count + 1)))
         if kids:
             front += ['<p class="item alert">\u25a0 ALERT: %s</p>' % esc(a)
                       for a in weather["alerts"]]
             front += ['<p class="item"><b>%s</b>: %s</p>' % (esc(n), esc(t))
                       for n, t, _ in weather["lines"][:3]]
+            home["weather.xhtml"] = brief["weather.xhtml"] = marks[-1][1]
             front.append('<p class="item"><a href="weather.xhtml">The week\'s forecast'
                          '</a> <span class="by">National Weather Service</span></p>')
         digest = []
         for it in items:
             count += 1
             fn = "s%03d.xhtml" % count
+            home[fn], brief[fn] = "f-" + fn[:-6], marks[-1][1]
             files.append((fn, story_page(it, pics, section)))
             kids.append((shorten(it["title"], 60), fn, []))
             if len(digest) < 3:
-                digest.append('<li><a href="%s"><b>%s</b></a> %s</li>'
-                              % (fn, esc(it["title"]), esc(gist(it))))
+                digest.append('<li id="t-%s"><a href="%s"><b>%s</b></a> %s</li>'
+                              % (fn[:-6], fn, esc(it["title"]), esc(gist(it))))
+                brief[fn] = "t-" + fn[:-6]
             if it is lead:
                 front[front.index(None)] = (
-                    '<div class="lead">%s<h3><a href="%s">%s</a></h3><p>%s '
+                    '<div class="lead" id="f-%s">%s<h3><a href="%s">%s</a></h3><p>%s '
                     '<span class="by">%s</span></p></div>' % (
-                        pic_tag(pics, photo, "Photo: " + it["title"]), fn, esc(it["title"]),
+                        fn[:-6], pic_tag(pics, photo, "Photo: " + it["title"]), fn, esc(it["title"]),
                         esc(shorten(words, 180)), esc(it["source"])))
                 continue
-            front.append('<p class="item"><a href="%s">%s</a> <span class="by">'
-                         '%s</span></p>' % (fn, esc(it["title"]), esc(it["source"])))
+            front.append('<p class="item" id="f-%s"><a href="%s">%s</a> <span class="by">'
+                         '%s</span></p>' % (fn[:-6], fn, esc(it["title"]), esc(it["source"])))
         toc.append((section, kids[0][1], kids))
         if digest:
-            short.append("<h2>%s</h2><ul>%s</ul>" % (tag(section), "".join(digest)))
+            short.append('<h2 id="%s">%s</h2><ul>%s</ul><p class="by"><a href="front.xhtml'
+                         '#%s">All %d stories</a> \u00b7 <a href="tldr.xhtml#top">Back to '
+                         'sections</a></p>' % (marks[-1][1], tag(section), "".join(digest),
+                                               marks[-1][1], len(items)))
 
     if mails or held:
         body = ["<h1>Your email</h1>"]
-        front.append('<h2><span class="tag"><a href="mail.xhtml">Your email (%d)'
-                     '</a></span></h2>' % len(mails))
+        head("Your email", "mail.xhtml", '<span class="tag"><a href="mail.xhtml">Your '
+             'email (%d)</a></span>' % len(mails))
+        home["mail.xhtml"] = marks[-1][1]
         for m in mails:
             body.append('<div class="card"><h2>%s</h2><p class="by">%s</p>'
                         '<p>%s</p></div>' % (
@@ -1226,8 +1258,11 @@ def build_epub(path, name, now, sections, mails, held, problems,
     notes = notes or {}
     if tldr and (short or notes.get("tldr")):
         openers.append(("TL;DR", "tldr.xhtml", (
-            '<h1>TL;DR</h1><p class="by">The day in a few minutes. Tap a headline for '
-            'the full story.</p>%s%s' % (notes.get("tldr", ""), boxed(short)))))
+            '<h1 id="top">TL;DR</h1><p class="by">The day in a few minutes. Tap a headline '
+            'for the full story.</p>%s%s%s' % (
+                notes.get("tldr", ""), jump([
+                    (label, "tldr.xhtml#" + at) for label, at, _ in marks
+                    if any('id="%s"' % at in x for x in short)]), boxed(short)))))
     layout = {"chain": signal_chain, "autopsy": autopsy}
     for key, _, label, intro in CLAUDE_PAGES:
         if notes.get(key):
@@ -1236,6 +1271,28 @@ def build_epub(path, name, now, sections, mails, held, problems,
     for n, (label, fn, body) in enumerate(openers):
         files.insert(n, (fn, page(label, '<div class="short">%s</div>' % body)))
         toc.insert(n, (label, fn, []))
+    # Every page gets links back to the spot it was opened from, and onwards.
+    have_brief = any(fn == "tldr.xhtml" for _, fn, _ in openers)
+    listed = "".join(short)
+    brief = {fn: at for fn, at in brief.items() if 'id="%s"' % at in listed}
+    for n, (fn, text) in enumerate(files):
+        back = [("Back to TL;DR", "tldr.xhtml" + ("#" + brief[fn] if fn in brief else ""))] \
+            if have_brief and fn != "tldr.xhtml" else []
+        back.append(("Front page", "front.xhtml" + ("#" + home[fn] if fn in home else "")))
+        onward = [("\u2039 Previous", files[n - 1][0])] if n else []
+        if n + 1 < len(files):
+            onward.append(("Next \u203a", files[n + 1][0]))
+        later = [(label, first) for label, _, first in marks
+                 if first in [f for f, _ in files[n + 1:]]]
+        if later and fn != "tldr.xhtml":
+            onward.append(("Skip to %s \u203a" % later[0][0], later[0][1]))
+        top = '<p class="bar">%s</p>' % " \u00b7 ".join(
+            '<a href="%s">%s%s</a>' % (to, "\u2039 " if k == 0 else "", esc(label))
+            for k, (label, to) in enumerate(back))
+        text = text.replace("<body>", "<body>" + top, 1)
+        at = text.rindex("</body>")
+        files[n] = (fn, text[:at] + jump(back + onward) + text[at:])
+    front.insert(1, jump([(label, "front.xhtml#" + at) for label, at, _ in marks]))
     if openers:
         front.insert(1, '<p class="item"><span class="tag">Start here</span> %s</p>'
                      % " \u00b7 ".join('<a href="%s"><b>%s</b></a>' % (fn, esc(label))
@@ -1338,6 +1395,9 @@ def build_weekly(path, now, sections):
            '<p class="dateline">%s</p>'
            % esc(span.upper())]
     toc = [("Front page", "front.xhtml", [])]
+    if len(sections) > 2:
+        out.append(jump([(heading or "The week", "front.xhtml#p%d" % n)
+                         for n, (heading, _) in enumerate(sections)]))
     for n, (heading, body) in enumerate(sections):
         label = heading or "The week"
         toc.append((label, "front.xhtml#p%d" % n, []))
